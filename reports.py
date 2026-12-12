@@ -14,9 +14,16 @@ from reportlab.platypus import (
 TECH_KEY = "Asset"
 
 
+def _cell(col: str, value) -> str:
+    if col.endswith("($)") and pd.notna(value):
+        return f"${value:,.0f}"
+    # The built-in PDF fonts have no emoji; drop anything they can't draw.
+    return str(value).encode("cp1252", "ignore").decode("cp1252").strip()
+
+
 def _table_from_df(df: pd.DataFrame, cols, col_widths=None):
     cols = [c for c in cols if c in df.columns]
-    data = [cols] + df[cols].astype(str).values.tolist()
+    data = [cols] + [[_cell(c, v) for c, v in zip(cols, row)] for row in df[cols].values.tolist()]
     t = Table(data, colWidths=col_widths, repeatRows=1)
     t.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
@@ -81,17 +88,20 @@ def build_pdf_report(
         f"respectively) and new deployment was zeroed out. Quadrant-gated sizing (Q1A/Q1/Q1B/"
         f"Q1C: 100%, Q2/Q3: 35%, Watch/Q4B/Q4C/Q4: 0% of the raw formula) is reflected in the "
         f"figures below. Total suggested new deployment across non-vetoed names: "
-        f"${total_alloc:,.0f} ({total_alloc / total_capital * 100:.0f}% of stated capital "
+        f"${total_alloc:,.0f} ({(total_alloc / total_capital * 100) if total_capital else 0:.0f}% of stated capital "
         f"${total_capital:,.0f}).", body,
     ))
 
-    # Top buys
-    story.append(Paragraph("Top Buys (highest Simon Score, not vetoed)", h2))
-    top_buys = scored[~(scored["Euphoria Veto"] | scored["Liquidity Trap"])].sort_values(
+    # Top buys: only names that are actually allocated new money
+    story.append(Paragraph("Top Buys (highest Simon Score with new money allocated)", h2))
+    top_buys = scored[scored["Computed Allocation ($)"] > 0].sort_values(
         "Simon Score", ascending=False
     ).head(10)
     cols = [TECH_KEY, "Simon Score", "Momentum Score", "Valuation Score", "Quadrant", "Computed Allocation ($)"]
-    story.append(_table_from_df(top_buys, cols))
+    if top_buys.empty:
+        story.append(Paragraph("No names are allocated new money this cycle.", body))
+    else:
+        story.append(_table_from_df(top_buys, cols))
 
     # Sub-score breakdown for anchor / building names
     story.append(Paragraph("Sub-Score Breakdown \u2014 Anchors & Building Names", h2))

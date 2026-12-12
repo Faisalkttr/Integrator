@@ -51,14 +51,10 @@ QUADRANT_COLORS = {
 }
 
 # How much of the raw position-sizing formula each quadrant is allowed to
-# keep, for NEW deployment. The formula (capital x structural weight x
-# conviction x technical multiplier) already zeroes out Q2/Q4C/Q4 via the
-# technical multiplier (Health < 40 -> multiplier 0), but it does NOT
-# discount Q3 (Health is green there) or the Neutral-status quadrants -
-# so without this gate, "Watch: Neutral Zone" and "Q4B: Fundamentals
-# Fading" names were receiving full-size dollar allocations despite
-# having no confirmed edge. This gate applies on top of the euphoria/
-# liquidity-trap veto, which still forces $0 regardless of quadrant.
+# keep, for NEW deployment only (it never triggers a sale - see
+# rebalance_engine). The technical multiplier separately zeroes new money
+# whenever raw Health Score < 40, even for a name whose Structural Health puts
+# it in a top quadrant. The euphoria/liquidity-trap veto forces $0 regardless.
 QUADRANT_SIZING_GATE = {
     "Q1A: Institutional Sweet Spot": 1.00,
     "Q1: Macro Anchor": 1.00,
