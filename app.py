@@ -15,7 +15,9 @@ Run locally:
 Deploy: push this repo to GitHub and connect it at share.streamlit.io
 """
 
+import hmac
 import io
+import os
 from datetime import datetime
 
 import numpy as np
@@ -23,6 +25,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+import history_store as hs
 import scoring_engine as se
 import quadrant_engine as qe
 import regime_engine as re_
@@ -62,6 +65,10 @@ TECH_REQUIRED = [
     "Crisis Alpha (LT)", "Real Days", "Data Fill %", "FX Mismatch",
 ]
 
+# Without these the scores cannot be computed at all.
+FUND_CRITICAL = ["Ticker", "Structural Weight", "Valuation Status", "Conviction Score"]
+TECH_CRITICAL = ["Asset", "Health Score"]
+
 _BLANK_TOKENS = {"nan", "", "-", "--", "n/a", "na", "none", "null"}
 
 
@@ -79,6 +86,7 @@ def parse_money(series: pd.Series) -> pd.Series:
         series.astype(str)
         .str.replace(",", "", regex=False)
         .str.replace("$", "", regex=False)
+        .str.replace("%", "", regex=False)
         .str.strip()
     )
     cleaned = cleaned.where(~cleaned.str.lower().isin(_BLANK_TOKENS), np.nan)
@@ -102,11 +110,15 @@ def _warn_and_drop_duplicates(df: pd.DataFrame, key: str, label: str, notes: lis
 def load_fundamental(file, notes: list) -> pd.DataFrame:
     df = pd.read_csv(file)
     df.columns = [c.strip() for c in df.columns]
+    blocking = [c for c in FUND_CRITICAL if c not in df.columns]
+    if blocking:
+        raise ValueError(f"Fundamental CSV is missing required column(s): {', '.join(blocking)}")
     missing = [c for c in FUND_REQUIRED if c not in df.columns]
     if missing:
         notes.append(("warning", f"**Fundamental CSV** is missing expected column(s): {missing}."))
     df["Structural Weight (%)"] = parse_percent(df["Structural Weight"])
-    df["Suggested $ Deployment"] = parse_money(df["Suggested $ Deployment"])
+    if "Suggested $ Deployment" in df.columns:
+        df["Suggested $ Deployment"] = parse_money(df["Suggested $ Deployment"])
     for col in ["Valuation Multiplier", "Expectations Burden", "Quality Score", "Conviction Score"]:
         if col in df.columns:
             df[col] = parse_money(df[col].astype(str).str.replace("x", "", regex=False))
@@ -118,6 +130,9 @@ def load_fundamental(file, notes: list) -> pd.DataFrame:
 def load_technical(file, notes: list) -> pd.DataFrame:
     df = pd.read_csv(file)
     df.columns = [c.strip() for c in df.columns]
+    blocking = [c for c in TECH_CRITICAL if c not in df.columns]
+    if blocking:
+        raise ValueError(f"Technical CSV is missing required column(s): {', '.join(blocking)}")
     missing = [c for c in TECH_REQUIRED if c not in df.columns]
     if missing:
         notes.append(("warning", f"**Technical CSV** is missing expected column(s): {missing}."))
@@ -210,6 +225,44 @@ def score_merged(
 
 
 # --------------------------------------------------------------------------
+# Settings, password and history database
+# --------------------------------------------------------------------------
+def get_setting(name: str) -> str:
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name])
+    except FileNotFoundError:  # no secrets.toml at all
+        pass
+    return os.environ.get(name, "")
+
+
+@st.cache_resource(show_spinner=False)
+def open_history(url: str):
+    return hs.connect(url)
+
+
+app_password = get_setting("APP_PASSWORD")
+if app_password and not st.session_state.get("authed"):
+    entered = st.text_input("Password", type="password")
+    if entered and hmac.compare_digest(entered.encode(), app_password.encode()):
+        st.session_state.authed = True
+        st.rerun()
+    if entered:
+        st.error("Wrong password.")
+    st.stop()
+
+history_db, history_note = None, ""
+database_url = get_setting("DATABASE_URL")
+if database_url:
+    if not app_password and not database_url.startswith("sqlite"):
+        history_note = "History is off: set APP_PASSWORD too, so visitors can't read your saved months."
+    else:
+        try:
+            history_db = open_history(database_url)
+        except Exception as e:  # message withheld: it can echo connection details
+            history_note = f"History is off: could not open the database ({type(e).__name__})."
+
+# --------------------------------------------------------------------------
 # UI - Sidebar
 # --------------------------------------------------------------------------
 st.sidebar.title("\U0001F4C1 Monthly Upload")
@@ -241,6 +294,17 @@ prev_scored_file = st.sidebar.file_uploader(
     "Previous month's SCORED export (downloaded from this app last time)",
     type=["csv"], key="prev",
 )
+
+data_month = None
+if history_db is not None:
+    picked = st.sidebar.date_input(
+        "Month this data belongs to", value=datetime.now().date(),
+        help="Any day in the month. It is saved, and compared, under that month.",
+    )
+    data_month = picked.strftime("%Y-%m")
+    st.sidebar.caption("Last month is loaded from the database automatically. An upload above overrides it.")
+elif history_note:
+    st.sidebar.warning(history_note)
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("\U0001F4BC Current holdings (optional)")
@@ -342,8 +406,14 @@ if not technical_file or not fundamental_file:
 if process_clicked:
     with st.spinner("Parsing and merging the two exports\u2026"):
         _run_notes = []
-        _technical_df = load_technical(technical_file, _run_notes)
-        _fundamental_df = load_fundamental(fundamental_file, _run_notes)
+        try:
+            technical_file.seek(0)
+            fundamental_file.seek(0)
+            _technical_df = load_technical(technical_file, _run_notes)
+            _fundamental_df = load_fundamental(fundamental_file, _run_notes)
+        except ValueError as e:
+            st.error(str(e))
+            st.stop()
         _merged = pd.merge(
             _technical_df, _fundamental_df,
             left_on=TECH_KEY, right_on=FUND_KEY,
@@ -426,9 +496,20 @@ st.markdown("---")
 
 # ---- Tripwires --------------------------------------------------------
 st.subheader("\U0001F6A8 What changed since last month")
-if prev_scored_file is not None:
+prev_scored, prev_source = None, ""
+try:
+    if prev_scored_file is not None:
+        prev_scored_file.seek(0)
+        prev_scored, prev_source = pd.read_csv(prev_scored_file), "the uploaded export"
+    elif history_db is not None:
+        prev_month, prev_scored = hs.load_previous(history_db, data_month)
+        prev_source = f"saved month {prev_month}"
+except Exception as e:
+    st.warning(f"Could not load the previous month ({type(e).__name__}).")
+
+if prev_scored is not None:
+    st.caption(f"Comparing against {prev_source}.")
     try:
-        prev_scored = pd.read_csv(prev_scored_file)
 
         # Quadrant Momentum (Phase 1: informational only, does not affect
         # Computed Allocation $). Reuses the same prev_scored upload the
@@ -480,10 +561,10 @@ if prev_scored_file is not None:
         if story_bits:
             st.markdown(" ".join(story_bits))
         else:
-            st.caption("Nothing material shifted versus last month's upload.")
+            st.caption("Nothing material shifted versus the previous month.")
 
         if tripwires.empty:
-            st.write("No threshold crossings detected vs. previous upload.")
+            st.write("No threshold crossings detected vs. the previous month.")
         else:
             st.dataframe(tripwires, width="stretch", hide_index=True)
             st.caption(
@@ -495,7 +576,7 @@ if prev_scored_file is not None:
         st.warning(f"Could not compare to previous export: {e}")
 else:
     tripwires = pd.DataFrame()
-    st.caption("Upload last month's scored export in the sidebar to enable tripwire detection and a month-over-month recap.")
+    st.caption("No earlier month yet: upload last month's scored export, or save this month to history, to enable tripwires.")
 
 st.markdown("---")
 
@@ -556,8 +637,15 @@ st.markdown("---")
 st.subheader("\U0001F504 Portfolio Rebalancing")
 if portfolio_file is not None:
     try:
+        portfolio_file.seek(0)
         portfolio_df = rb.load_portfolio(portfolio_file)
-        rebalance_df, unmatched_holdings = rb.compute_rebalance(scored, portfolio_df, total_capital)
+        weight_total = st.session_state.fundamental_df["Structural Weight (%)"].sum()
+        rebalance_df, unmatched_holdings = rb.compute_rebalance(scored, portfolio_df, weight_total)
+        st.caption(
+            "Target weight is the Structural Weight from your Fundamental CSV. "
+            "Weak technicals only pause new buying; Exit is reserved for vetoed names, "
+            "Q4: Broken and zero-weight names."
+        )
         rebal_cols = [
             TECH_KEY, "Held", "Current Value", "Current Weight (%)", "Target Weight (%)",
             "Quadrant", "Euphoria Veto", "Liquidity Trap", "Recommendation",
@@ -592,6 +680,39 @@ with st.expander(f"\U0001F50D Technical-only tickers ({len(tech_only)}) \u2014 n
     st.dataframe(tech_only, width="stretch", hide_index=True)
 
 st.markdown("---")
+
+# ---- History --------------------------------------------------------------
+if history_db is not None:
+    st.subheader("\U0001F5C4\ufe0f Month-by-month history")
+    try:
+        already = data_month in hs.saved_months(history_db)
+        label = f"Replace saved {data_month}" if already else f"Save {data_month} to history"
+        if st.button(label, type="primary"):
+            n_saved = hs.save_month(history_db, data_month, scored)
+            st.success(f"Saved {n_saved} assets for {data_month}.")
+        history_df = hs.load_all(history_db)
+        if history_df.empty:
+            st.caption("Nothing saved yet.")
+        else:
+            metric = st.selectbox(
+                "Measure", ["Simon Score", "Health Score", "Conviction Score", "Computed Allocation ($)"]
+            )
+            top_assets = scored.sort_values("Simon Score", ascending=False)[TECH_KEY].head(5).tolist()
+            chosen = st.multiselect(
+                "Assets", sorted(history_df[TECH_KEY].unique()),
+                default=[a for a in top_assets if a in set(history_df[TECH_KEY])],
+            )
+            shown = history_df[history_df[TECH_KEY].isin(chosen)]
+            if not shown.empty:
+                trend = px.line(shown, x="Month", y=metric, color=TECH_KEY, markers=True)
+                trend.update_xaxes(type="category")
+                st.plotly_chart(trend, width="stretch")
+                st.dataframe(
+                    shown.pivot(index=TECH_KEY, columns="Month", values="Quadrant"), width="stretch"
+                )
+    except Exception as e:
+        st.warning(f"History is unavailable right now ({type(e).__name__}).")
+    st.markdown("---")
 
 # ---- Exports ------------------------------------------------------------
 st.subheader("\U0001F4E4 Exports")

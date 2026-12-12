@@ -1,5 +1,11 @@
-"""Compares current holdings (uploaded) against the model's target allocation
-and issues Buy More / Hold / Trim / Exit / New Buy recommendations.
+"""Compares current holdings (uploaded) against your intended portfolio and
+issues Buy More / Hold / Trim / Exit / New Buy recommendations.
+
+Target weight is the Structural Weight from the Fundamental CSV (the intended
+size of the position), NOT this month's new-money allocation. Quadrant gating
+and weak Health only block new buying; they never trigger a sale by themselves.
+Exit is reserved for vetoed names, Q4: Broken, and names whose Structural
+Weight is explicitly zero.
 
 Expected current-portfolio CSV columns (case-insensitive match on Ticker):
     Ticker, Shares, Cost Basis (optional), Current Value (or Current Price + Shares)
@@ -11,62 +17,84 @@ import pandas as pd
 SWEET_SPOT_QUADRANTS = {"Q1A: Institutional Sweet Spot", "Q1: Macro Anchor"}
 
 
+def _to_number(series: pd.Series) -> pd.Series:
+    """Accepts plain numbers and formatted text such as "$10,000" or "1,250"."""
+    cleaned = series.astype(str).str.replace(r"[$,\s]", "", regex=True)
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
 def load_portfolio(file) -> pd.DataFrame:
     df = pd.read_csv(file)
     df.columns = [c.strip() for c in df.columns]
-    ticker_col = next((c for c in df.columns if c.lower() == "ticker"), df.columns[0])
-    df = df.rename(columns={ticker_col: "Ticker"})
+    by_lower = {c.lower(): c for c in df.columns}
+    renames = {by_lower.get("ticker", df.columns[0]): "Ticker"}
+    for name in ("Shares", "Current Value", "Current Price"):
+        if name.lower() in by_lower:
+            renames[by_lower[name.lower()]] = name
+    df = df.rename(columns=renames)
     df["Ticker"] = df["Ticker"].astype(str).str.strip()
-    if "Current Value" not in df.columns and {"Current Price", "Shares"}.issubset(df.columns):
-        df["Current Value"] = pd.to_numeric(df["Current Price"], errors="coerce") * pd.to_numeric(
-            df["Shares"], errors="coerce"
-        )
-    if "Current Value" in df.columns:
-        df["Current Value"] = pd.to_numeric(df["Current Value"], errors="coerce")
-    return df
+    for name in ("Shares", "Current Value", "Current Price"):
+        if name in df.columns:
+            df[name] = _to_number(df[name])
+    if "Current Value" not in df.columns:
+        if not {"Current Price", "Shares"}.issubset(df.columns):
+            raise ValueError("needs a 'Current Value' column, or both 'Current Price' and 'Shares'")
+        df["Current Value"] = df["Current Price"] * df["Shares"]
+
+    # Several lots of one ticker are one position. If any lot's value is
+    # unreadable, the whole position is unknown rather than understated.
+    value = df.groupby("Ticker", sort=False)["Current Value"].agg(lambda v: v.sum(skipna=False))
+    out = value.reset_index()
+    if "Shares" in df.columns:
+        out["Shares"] = out["Ticker"].map(df.groupby("Ticker")["Shares"].sum(min_count=1))
+    return out
 
 
 def _recommend(row) -> str:
     held = bool(row.get("Held"))
     veto = bool(row.get("Euphoria Veto")) or bool(row.get("Liquidity Trap"))
     quadrant = row.get("Quadrant", "")
-    cw, tw = row.get("Current Weight (%)"), row.get("Target Weight (%)")
+    current, target = row.get("Current Weight (%)"), row.get("Target Weight (%)")
+    new_money = row.get("Computed Allocation ($)", 0) > 0
 
-    if held and (veto or quadrant == "Q4: Broken"):
+    if not held:
+        if not veto and quadrant in SWEET_SPOT_QUADRANTS and new_money:
+            return "\U0001F195 New Buy"
+        return "\u2014 No Action"
+
+    if veto or quadrant == "Q4: Broken":
         return "\U0001F534 Exit"
-    if held and pd.notna(cw) and pd.notna(tw):
-        if tw == 0 and cw > 0:
-            return "\U0001F534 Exit"
-        if cw > tw * 1.25:
-            return "\U0001F7E1 Trim"
-        if cw < tw * 0.75 and not veto:
-            return "\U0001F7E2 Buy More"
-        return "\u26aa Hold"
-    if not held and not veto and quadrant in SWEET_SPOT_QUADRANTS and row.get("Computed Allocation ($)", 0) > 0:
-        return "\U0001F195 New Buy"
-    if held:
-        return "\u26aa Hold"
-    return "\u2014 No Action"
+    if pd.isna(current):
+        return "\u26a0\ufe0f Check holding value"
+    if pd.isna(target):
+        return "\u26a0\ufe0f Check structural weight"
+    if target == 0:
+        return "\U0001F534 Exit"
+    if current > target * 1.25:
+        return "\U0001F7E1 Trim"
+    if current < target * 0.75 and new_money:
+        return "\U0001F7E2 Buy More"
+    return "\u26aa Hold"
 
 
-def compute_rebalance(scored: pd.DataFrame, portfolio_df: pd.DataFrame, total_capital: float) -> pd.DataFrame:
-    total_current_value = portfolio_df["Current Value"].sum() if "Current Value" in portfolio_df else np.nan
-
+def compute_rebalance(scored: pd.DataFrame, portfolio_df: pd.DataFrame, weight_total: float):
+    """`weight_total` is the sum of Structural Weight (%) across the whole
+    Fundamental CSV. Above 100 the targets are scaled down to add up to 100;
+    otherwise they are used as given (the remainder is treated as cash)."""
     merged = scored.merge(
-        portfolio_df, left_on="Asset", right_on="Ticker", how="left", suffixes=("", "_pos")
+        portfolio_df, left_on="Asset", right_on="Ticker", how="left",
+        suffixes=("", "_pos"), indicator="_match",
     )
-    merged["Held"] = merged["Ticker_pos" if "Ticker_pos" in merged.columns else "Ticker"].notna()
-    if "Current Value" not in merged.columns:
-        merged["Current Value"] = np.nan
+    merged["Held"] = merged.pop("_match") == "both"
 
-    if pd.notna(total_current_value) and total_current_value > 0:
-        merged["Current Weight (%)"] = (merged["Current Value"] / total_current_value * 100).round(2)
+    total_value = portfolio_df["Current Value"].sum()
+    if total_value > 0:
+        merged["Current Weight (%)"] = (merged["Current Value"] / total_value * 100).round(2)
     else:
         merged["Current Weight (%)"] = np.nan
 
-    merged["Target Weight (%)"] = (
-        merged["Computed Allocation ($)"] / total_capital * 100 if total_capital else np.nan
-    ).round(2)
+    scale = 100.0 / weight_total if weight_total > 100 else 1.0
+    merged["Target Weight (%)"] = (merged["Structural Weight (%)"] * scale).round(2)
 
     merged["Recommendation"] = merged.apply(_recommend, axis=1)
 

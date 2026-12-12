@@ -20,6 +20,7 @@ regime_engine.py       Manual macro regime overlay (Crisis/Expansion/etc.)
 tripwire_engine.py     Month-over-month threshold crossings with confirmation
 rebalance_engine.py    Current holdings vs. target allocation
 reports.py             PDF report builder (reportlab)
+history_store.py       Optional month-by-month database
 requirements.txt       Python dependencies
 ```
 
@@ -52,30 +53,40 @@ streamlit run app.py
 
 ## Deploy on GitHub + Streamlit Community Cloud (free)
 
-1. Create a new GitHub repo, e.g. `dual-engine-portfolio`.
-2. Add `app.py`, `reports.py`, and `requirements.txt` to the repo root
-   and push:
-   ```bash
-   git init
-   git add .
-   git commit -m "Dual Engine Portfolio Synchronizer"
-   git branch -M main
-   git remote add origin https://github.com/<you>/dual-engine-portfolio.git
-   git push -u origin main
-   ```
-3. Go to **share.streamlit.io**, sign in with GitHub, click **New app**,
+1. Push **every** file in this repository (all the `.py` files and
+   `requirements.txt`) to your GitHub repo.
+2. Go to **share.streamlit.io**, sign in with GitHub, click **New app**,
    pick the repo/branch and set the main file to `app.py`. Deploy.
-4. Every month: open the app, upload that month's Technical + Fundamental
-   CSVs in the sidebar, and (optionally) upload **last month's downloaded
-   "scored export" CSV** to unlock tripwire detection — the app treats
-   its own previous output as the historical baseline, so no database is
-   required.
+3. Every month: open the app and upload that month's Technical + Fundamental
+   CSVs. For tripwires, either use the history database below or upload last
+   month's downloaded "scored export" CSV.
+
+## Automatic month-to-month history (optional)
+
+1. Create a free Postgres database (for example at neon.com) and copy its
+   connection string.
+2. In Streamlit Cloud open your app's **Settings -> Secrets** and add:
+   ```toml
+   DATABASE_URL = "postgresql://user:password@host/dbname?sslmode=require"
+   APP_PASSWORD = "choose-a-long-password"
+   ```
+3. Each month, check **Month this data belongs to**, process your files and
+   click **Save to history**. The previous saved month is then loaded
+   automatically for tripwires and quadrant momentum, and the history section
+   charts each asset over time.
+
+To run history locally instead:
+`DATABASE_URL=sqlite:///history.sqlite streamlit run app.py`.
+Do not use SQLite on Streamlit Cloud: its disk is wiped on restart.
+
+Never commit the connection string or password to the repository. Holdings are
+not stored, only the scored table.
 
 ## How scoring works
 
 - **Four sub-scores** (0–100 each), computed from your columns. Note:
-  quadrant membership and the euphoria/liquidity-trap vetoes deliberately
-  stay on **Health Score (63-day)** throughout this app — that's an
+  the euphoria/liquidity-trap vetoes, sizing multiplier and tripwires stay
+  on **Health Score (63-day)** — that's an
   explicit choice (see "Technical Score Basis" below), not an oversight.
   Momentum and Crisis Resilience below are display/ranking metrics only
   (nothing vetoes or classifies off them), so they're built to honestly
@@ -115,21 +126,12 @@ streamlit run app.py
   Momentum/Crisis Resilience score isn't a fixed yardstick across
   different months if the uploaded universe's spread changes.
 
-- **Technical Score Basis**: quadrant membership (Technical Green/
-  Neutral/Red bands) and both vetoes use **Health Score**, which is your
-  Technical Engine's 63-day trading-window score, NOT its 252-day LT
-  Score - these are genuinely different numbers computed in the same
-  engine (`app__plotv2_.py`'s `generate_automated_scoring`, mode=
-  "trading" vs mode="longterm"; on real data Health Score and LT Score
-  correlate only ~0.12). This means quadrants and vetoes react to
-  quarterly price action, not year-long trend - a deliberate choice, not
-  a bug: it keeps the euphoria/liquidity-trap vetoes fast-reacting to
-  acute risk, at the cost of possibly classifying a name like VRSN
-  (Health 2.6, LT Score 91.7) as Technical Red / $0 allocation during a
-  rough quarter despite a strong 12-month trend. If you'd rather
-  quadrants/vetoes react to the 252-day LT Score instead, that's a
-  `quadrant_engine.py` / `scoring_engine.py` change - ask for it
-  explicitly, since it changes which names qualify for new capital.
+- **Technical Score Basis**: quadrant membership uses **Structural Health**
+  (70% LT Score, 252-day + 30% Health Score, 63-day), so it follows the
+  long-term trend. The vetoes, sizing multiplier and tripwires use raw
+  **Health Score**, so they react quickly to acute risk. A name can therefore
+  sit in Q1A and still get $0 new money while its Health is below 40. That
+  pauses buying; it does not tell you to sell.
 - **Simon Score** = weighted blend of the four sub-scores (defaults:
   35% Momentum / 25% Quality / 25% Valuation / 15% Crisis — adjustable
   in the sidebar), then:
@@ -137,7 +139,7 @@ streamlit run app.py
   - **×0.70** if Liquidity Trap is triggered
   - **+ Regime Adjustment** from the macro overlay (see below), clipped to 0–100
 - **Quadrants**: every asset is placed on a 3x3 grid — Technical status
-  (Green: Health ≥ 60, Neutral: 40–60, Red: < 40) crossed with
+  (Green: Structural Health ≥ 60, Neutral: 40–60, Red: < 40) crossed with
   Fundamental status (Green: Conviction ≥ 65, Neutral: 50–65, Red: < 50)
   — so nothing falls through into an undefined middle zone the way the
   original four-quadrant spec did:
@@ -157,7 +159,7 @@ streamlit run app.py
   - **Q4B: Fundamentals Fading** — Tech Neutral, Fund Red
   - **Q4C: Technical Breakdown** — Tech Red, Fund Neutral
   - **Q4: Broken** — Tech Red, Fund Red
-  - **Unclassified (missing data)** — only when Health or Conviction is
+  - **Unclassified (missing data)** — only when both health scores, or Conviction, are
     genuinely missing from the source CSV
 - **Euphoria veto**: Health > 70 AND (Valuation Status contains "Halt"
   OR Expectations Burden > 15) → new deployment forced to $0, score ×0.60.
@@ -183,13 +185,16 @@ streamlit run app.py
   false bottoms (a name technically crossing 40 on a dead-cat bounce
   inside a broader downtrend still shows up, but flagged Unconfirmed).
 - **Portfolio rebalancing**: upload a CSV with `Ticker, Shares, Current
-  Value` (or `Ticker, Shares, Current Price`) and every held name gets
-  a recommendation:
-  - **Exit** — vetoed or in Q4: Broken
+  Value` (or `Ticker, Shares, Current Price`). Target weight is the
+  **Structural Weight** from the Fundamental CSV (scaled down if the weights
+  add to more than 100%); current weight is the share of your uploaded
+  holdings. Every name gets one recommendation:
+  - **Exit** — held, and vetoed, in Q4: Broken, or at zero structural weight
   - **Trim** — current weight > 1.25× target weight
-  - **Buy More** — current weight < 0.75× target weight and not vetoed
+  - **Buy More** — current weight < 0.75× target and allocated new money
   - **Hold** — otherwise
-  - **New Buy** — not currently held, in Q1/Q1A, and has a nonzero target allocation
+  - **Check holding value / structural weight** — that figure is unreadable
+  - **New Buy** — not held, in Q1/Q1A, and allocated new money
 - **Quadrant-gated sizing** (sidebar toggle, on by default): the raw
   sizing formula only zeroes out Health < 40 names, so without this
   gate, **Watch: Neutral Zone** and **Q4B: Fundamentals Fading** names
@@ -227,8 +232,3 @@ tools.
   data. Wiring in a real feed (e.g. FRED API for yields, a crypto/metals
   price API) would let the app auto-select the regime instead of asking
   you to pick it — a natural v3 addition inside `regime_engine.py`.
-- **Persistent historical database**: Streamlit Cloud's filesystem is
-  ephemeral, so this app uses "upload last month's export" instead of
-  SQLite. If you deploy somewhere with persistent disk (e.g. a small
-  VM), you can swap in `sqlite3` to store `historical.sqlite`
-  automatically instead of requiring a manual upload each month.
